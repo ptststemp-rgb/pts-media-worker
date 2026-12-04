@@ -159,8 +159,9 @@ func (w *worker) probeAll(ctx context.Context, job *config) error {
 		if len(languages) == 0 {
 			return w.failWith(ctx, job, fmt.Sprintf("No audio track was detected in S%02dE%02d", episode.Season, episode.Episode))
 		}
+		bytes, _ := strconv.ParseInt(probe.Format.Size, 10, 64)
 		if err := w.postJSON(ctx, "/api/worker/probe", map[string]any{
-			"id": job.ID, "generation": job.Generation,
+			"id": job.ID, "generation": job.Generation, "bytes": bytes,
 			"season": episode.Season, "episode": episode.Episode, "streams": languages,
 		}); err != nil {
 			return err
