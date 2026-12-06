@@ -41,6 +41,17 @@ type remoteFile struct {
 	requests     int
 }
 
+// rangeFile is the bounded random-access view used by the container parsers.
+// remoteFile serves it over validated HTTP ranges; archive probes serve a
+// bounded in-memory member prefix.
+type rangeFile interface {
+	Size() int64
+	ReadAt(p []byte, off int64) (int, error)
+}
+
+// Size reports the verified object length.
+func (f *remoteFile) Size() int64 { return f.size }
+
 type contentRange struct {
 	start int64
 	end   int64
@@ -238,6 +249,11 @@ func probeRemoteFile(file *remoteFile) (Probe, error) {
 	if err != nil {
 		return Probe{}, err
 	}
+	return sanitizeRemoteProbe(probe)
+}
+
+// sanitizeRemoteProbe keeps remote caching bounded even after a partial parse.
+func sanitizeRemoteProbe(probe Probe) (Probe, error) {
 	for i := range probe.Streams {
 		stream := &probe.Streams[i]
 		if len(stream.CodecName) > 128 || len(stream.Tags.Language) > 128 {
@@ -294,7 +310,7 @@ func allZero(data []byte) bool {
 	return true
 }
 
-func probeMP4(file *remoteFile) (Probe, error) {
+func probeMP4(file rangeFile) (Probe, error) {
 	moov, err := findMP4Moov(file)
 	if err != nil {
 		return Probe{}, err
@@ -302,10 +318,10 @@ func probeMP4(file *remoteFile) (Probe, error) {
 	return parseMP4Moov(moov)
 }
 
-func findMP4Moov(file *remoteFile) ([]byte, error) {
-	for off := int64(0); off < file.size; {
+func findMP4Moov(file rangeFile) ([]byte, error) {
+	for off := int64(0); off < file.Size(); {
 		header := make([]byte, 16)
-		if remaining := file.size - off; remaining < int64(len(header)) {
+		if remaining := file.Size() - off; remaining < int64(len(header)) {
 			header = header[:remaining]
 		}
 		n, err := file.ReadAt(header, off)
@@ -325,9 +341,9 @@ func findMP4Moov(file *remoteFile) ([]byte, error) {
 			size = int64(binary.BigEndian.Uint64(header[8:16]))
 			headerSize = 16
 		} else if size == 0 {
-			size = file.size - off
+			size = file.Size() - off
 		}
-		if size < headerSize || size > file.size-off {
+		if size < headerSize || size > file.Size()-off {
 			return nil, errors.New("invalid MP4 box size")
 		}
 		if typ == "moov" {
@@ -523,9 +539,9 @@ func mp4Codec(format string) string {
 	}
 }
 
-func probeMatroska(file *remoteFile) (Probe, error) {
+func probeMatroska(file rangeFile) (Probe, error) {
 	for _, window := range []int64{mkvFirstWindow, mkvWindow} {
-		size := file.size
+		size := file.Size()
 		if size > window {
 			size = window
 		}
@@ -536,7 +552,7 @@ func probeMatroska(file *remoteFile) (Probe, error) {
 		if tracks, ok := findMKVTracks(data); ok {
 			return parseMKVTracks(tracks)
 		}
-		if file.size <= window {
+		if file.Size() <= window {
 			break
 		}
 	}

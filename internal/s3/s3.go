@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -35,6 +36,9 @@ type Client struct {
 	http     *http.Client
 	now      func() time.Time
 	endpoint *url.URL
+	// Some S3-compatible providers reject If-None-Match on object writes.
+	// The first 501 switches later writes to the existence-check fallback.
+	conditionalUnsupported atomic.Bool
 }
 
 func New(cfg Config, client *http.Client) (*Client, error) {
@@ -324,46 +328,41 @@ func (c *Client) ListBuckets(ctx context.Context) ([]string, error) {
 	return names, nil
 }
 
-// HeadObject verifies one object exists and returns its recorded length. It is
-// used by Settings to prove that a write can be read back immediately.
-func (c *Client) HeadObject(ctx context.Context, key string, want int64) error {
-	if key == "" || strings.HasPrefix(key, "/") || strings.Contains(key, "..") {
-		return errors.New("invalid object key")
-	}
-	target := *c.endpoint
-	target.Path = strings.TrimSuffix(c.endpoint.Path, "/") + "/" + c.cfg.Bucket + "/" + key
-	request, err := http.NewRequestWithContext(ctx, http.MethodHead, target.String(), nil)
+// HeadObjectSize reports an object's recorded length. Missing objects return
+// exists=false without an error, which lets writes enforce no-overwrite on
+// providers that reject conditional PUT.
+func (c *Client) HeadObjectSize(ctx context.Context, key string) (int64, bool, error) {
+	request, err := c.objectRequest(ctx, http.MethodHead, key, nil, nil, nil, 0, emptySHA256)
 	if err != nil {
-		return err
+		return 0, false, err
 	}
-	stamp := c.now().UTC()
-	amzDate := stamp.Format("20060102T150405Z")
-	date := stamp.Format("20060102")
-	request.Header.Set("x-amz-content-sha256", emptySHA256)
-	request.Header.Set("x-amz-date", amzDate)
-	request.Header.Set("Host", target.Host)
-	canonicalHeaders := "host:" + target.Host + "\n" +
-		"x-amz-content-sha256:" + emptySHA256 + "\n" +
-		"x-amz-date:" + amzDate + "\n"
-	signedHeaders := "host;x-amz-content-sha256;x-amz-date"
-	canonicalRequest := strings.Join([]string{http.MethodHead, target.EscapedPath(), "", canonicalHeaders, signedHeaders, emptySHA256}, "\n")
-	scope := date + "/" + c.cfg.Region + "/s3/aws4_request"
-	requestHash := sha256.Sum256([]byte(canonicalRequest))
-	stringToSign := "AWS4-HMAC-SHA256\n" + amzDate + "\n" + scope + "\n" + hex.EncodeToString(requestHash[:])
-	signature := hex.EncodeToString(hmacSHA256(c.signingKey(date), []byte(stringToSign)))
-	request.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential="+c.cfg.AccessKey+"/"+scope+
-		", SignedHeaders="+signedHeaders+", Signature="+signature)
 	response, err := c.http.Do(request)
 	if err != nil {
-		return fmt.Errorf("storage endpoint unreachable: %w", err)
+		return 0, false, fmt.Errorf("storage endpoint unreachable: %w", err)
 	}
 	defer response.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 64<<10))
-	if response.StatusCode < 200 || response.StatusCode > 299 {
-		return fmt.Errorf("storage endpoint returned status %d", response.StatusCode)
+	if response.StatusCode == http.StatusNotFound {
+		return 0, false, nil
 	}
-	if response.ContentLength != want {
-		return fmt.Errorf("storage object length %d does not match %d", response.ContentLength, want)
+	if response.StatusCode < 200 || response.StatusCode > 299 {
+		return 0, false, fmt.Errorf("storage endpoint returned status %d", response.StatusCode)
+	}
+	return response.ContentLength, true, nil
+}
+
+// HeadObject verifies one object exists and returns its recorded length. It is
+// used by Settings to prove that a write can be read back immediately.
+func (c *Client) HeadObject(ctx context.Context, key string, want int64) error {
+	length, exists, err := c.HeadObjectSize(ctx, key)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return fmt.Errorf("storage endpoint returned status %d", http.StatusNotFound)
+	}
+	if length != want {
+		return fmt.Errorf("storage object length %d does not match %d", length, want)
 	}
 	return nil
 }

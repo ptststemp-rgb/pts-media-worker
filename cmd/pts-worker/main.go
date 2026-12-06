@@ -38,6 +38,9 @@ type config struct {
 	Generation  int64     `json:"generation"`
 	Status      string    `json:"status"`
 	Episodes    []episode `json:"episodes"`
+	// Uploaded lists verified outputs carried into this retry generation by
+	// the control plane, so this run must not re-download or re-encode them.
+	Uploaded []string `json:"uploaded,omitempty"`
 }
 
 type episode struct {
@@ -227,11 +230,25 @@ func (w *worker) processAll(ctx context.Context, job *config) error {
 		return err
 	}
 	defer os.RemoveAll(workdir)
+	carried := make(map[string]bool, len(job.Uploaded))
+	for _, name := range job.Uploaded {
+		carried[name] = true
+	}
 	for _, episode := range job.Episodes {
 		if len(episode.Audio) == 0 {
 			return errors.New("job has no selected audio")
 		}
 		tag := fmt.Sprintf("S%02dE%02d", episode.Season, episode.Episode)
+		name, err := media.OutputFileName(job.Kind, job.Title, job.Year, episode.Season, episode.Episode)
+		if err != nil {
+			return err
+		}
+		if carried[name] {
+			if err := w.event(ctx, job, "info", "Reusing verified output "+tag, "uploading", episode.Season, episode.Episode); err != nil {
+				return err
+			}
+			continue
+		}
 		stage, action := "downloading", "Downloading"
 		if archiveEpisode(episode) {
 			stage, action = "extracting", "Extracting"
@@ -249,10 +266,6 @@ func (w *worker) processAll(ctx context.Context, job *config) error {
 		output := filepath.Join(workdir, tag+".mp4")
 		err = w.encodeEpisode(ctx, job, episode, input, output, tag)
 		cleanup()
-		if err != nil {
-			return err
-		}
-		name, err := media.OutputFileName(job.Kind, job.Title, job.Year, episode.Season, episode.Episode)
 		if err != nil {
 			return err
 		}

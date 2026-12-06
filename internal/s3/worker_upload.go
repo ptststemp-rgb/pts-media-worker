@@ -22,7 +22,9 @@ func (c *Client) SignArchiveUpload(ctx context.Context, key string, size int64, 
 	}
 	headers := make(http.Header)
 	headers.Set("Content-Type", "video/mp4")
-	headers.Set("If-None-Match", "*")
+	// Blomp rejects conditional PUTs (501 NotImplemented). The key is unique
+	// to one job generation, reserveArchiveTask permits one signed upload,
+	// and confirmWorkerArchive verifies the object SHA-256 afterwards.
 	headers.Set("Content-Length", strconv.FormatInt(size, 10))
 	request, err := c.objectRequest(ctx, http.MethodPut, key, nil, headers, nil, size, hex.EncodeToString(checksum))
 	if err != nil {

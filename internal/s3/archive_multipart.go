@@ -84,9 +84,28 @@ func (c *Client) FinishArchive(ctx context.Context, key, uploadID string, parts 
 	if err != nil {
 		return err
 	}
+	conditional := !c.conditionalUnsupported.Load()
+	err = c.finishArchive(ctx, key, uploadID, payload, conditional)
+	if err == nil || !errors.Is(err, errConditionalUnsupported) {
+		return err
+	}
+	c.conditionalUnsupported.Store(true)
+	_, exists, err := c.HeadObjectSize(ctx, key)
+	if err != nil {
+		return err
+	}
+	if exists {
+		return ErrObjectExists
+	}
+	return c.finishArchive(ctx, key, uploadID, payload, false)
+}
+
+func (c *Client) finishArchive(ctx context.Context, key, uploadID string, payload []byte, conditional bool) error {
 	headers := make(http.Header)
 	headers.Set("Content-Type", "application/xml")
-	headers.Set("If-None-Match", "*")
+	if conditional {
+		headers.Set("If-None-Match", "*")
+	}
 	response, err := c.archiveControl(ctx, http.MethodPost, key, url.Values{"uploadId": {uploadID}}, headers, payload)
 	if err != nil {
 		return err
@@ -94,6 +113,17 @@ func (c *Client) FinishArchive(ctx context.Context, key, uploadID string, parts 
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusPreconditionFailed {
 		return ErrObjectExists
+	}
+	if response.StatusCode == http.StatusNotImplemented && conditional {
+		var detail struct {
+			XMLName xml.Name `xml:"Error"`
+			Code    string   `xml:"Code"`
+		}
+		raw, readErr := io.ReadAll(io.LimitReader(response.Body, 16<<10))
+		if readErr == nil && xml.Unmarshal(raw, &detail) == nil && detail.Code == "NotImplemented" {
+			return errConditionalUnsupported
+		}
+		return objectStatus(response.StatusCode)
 	}
 	if response.StatusCode != http.StatusOK {
 		return objectStatus(response.StatusCode)
