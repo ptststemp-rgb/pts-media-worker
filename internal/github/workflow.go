@@ -1,0 +1,58 @@
+package github
+
+// WorkflowName is the fixed workflow file the control plane writes.
+const WorkflowName = "pts-media.yml"
+
+// WorkflowPath is where the generic workflow lives in each account repo.
+const WorkflowPath = workflowDir + WorkflowName
+
+// Workflow is the managed template for exact attempts. It uses no repository
+// secrets or third-party actions, and checks out the pinned public worker.
+const Workflow = `name: PTS media worker
+run-name: ` + attemptRunNamePrefix + `${{ inputs.attempt_id }}
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: PTS job identifier
+        required: true
+        type: string
+      attempt_id:
+        description: PTS attempt UUID
+        required: true
+        type: string
+permissions: {}
+concurrency:
+  group: ` + attemptRunNamePrefix + `${{ inputs.attempt_id }}
+  cancel-in-progress: false
+jobs:
+  media:
+    if: ${{ github.ref == 'refs/heads/main' && github.run_attempt == '1' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    permissions:
+      id-token: write
+    steps:
+      - name: Build worker
+        env:
+          PTS_WORKER_REPO: ${{ vars.PTS_WORKER_REPO }}
+          PTS_WORKER_COMMIT: ${{ vars.PTS_WORKER_COMMIT }}
+        run: |
+          set -euo pipefail
+          [[ "$PTS_WORKER_REPO" =~ ^[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+$ ]]
+          [[ "$PTS_WORKER_COMMIT" =~ ^[0-9a-fA-F]{40}$ ]]
+          PTS_WORKER_COMMIT="${PTS_WORKER_COMMIT,,}"
+          git init --quiet "$RUNNER_TEMP/worker"
+          cd "$RUNNER_TEMP/worker"
+          git fetch --quiet --depth=1 --no-tags "https://github.com/${PTS_WORKER_REPO}.git" "$PTS_WORKER_COMMIT"
+          git checkout --quiet --detach "$PTS_WORKER_COMMIT"
+          go build -trimpath -o "$RUNNER_TEMP/pts-worker" ./cmd/pts-worker
+      - name: Run job
+        env:
+          PTS_CALLBACK_URL: ${{ vars.PTS_CALLBACK_URL }}
+          PTS_JOB_ID: ${{ inputs.job_id }}
+          PTS_ATTEMPT_ID: ${{ inputs.attempt_id }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/pts-worker"
+`

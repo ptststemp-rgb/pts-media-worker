@@ -29,17 +29,36 @@ type Probe struct {
 		Duration string `json:"duration"`
 		Size     string `json:"size"`
 	} `json:"format"`
-	Streams []struct {
-		Index     int    `json:"index"`
-		CodecType string `json:"codec_type"`
-		CodecName string `json:"codec_name"`
-		BitRate   string `json:"bit_rate"`
-		Channels  int    `json:"channels"`
-		Tags      struct {
-			Language string `json:"language"`
-		} `json:"tags"`
-	} `json:"streams"`
+	Streams []ProbeStream `json:"streams"`
 }
+
+// ProbeStream holds file stream metadata; only FFprobe on the local input can
+// supply global stream indexes for encoding.
+type ProbeStream struct {
+	Index             int    `json:"index"`
+	CodecType         string `json:"codec_type"`
+	CodecName         string `json:"codec_name"`
+	BitRate           string `json:"bit_rate"`
+	Channels          int    `json:"channels"`
+	Width             int    `json:"width"`
+	Height            int    `json:"height"`
+	PixelFormat       string `json:"pix_fmt"`
+	SampleAspectRatio string `json:"sample_aspect_ratio"`
+	AverageFrameRate  string `json:"avg_frame_rate"`
+	Start             string `json:"start_time"`
+	Duration          string `json:"duration"`
+	Disposition       struct {
+		AttachedPicture int `json:"attached_pic"`
+	} `json:"disposition"`
+	SideData []struct {
+		Rotation int `json:"rotation"`
+	} `json:"side_data_list"`
+	Tags struct {
+		Language string `json:"language"`
+	} `json:"tags"`
+}
+
+func (s ProbeStream) LanguageCode() string { return normalizeLanguage(s.Tags.Language) }
 
 // Undetermined is used when a track has no usable language tag.
 const Undetermined = "undetermined"
@@ -139,6 +158,7 @@ var canonicalCodes = map[string]string{
 	"id": "ind", "nl": "nld", "pl": "pol", "sv": "swe", "no": "nor", "da": "dan",
 	"fi": "fin", "el": "ell", "he": "heb", "cs": "ces", "hu": "hun", "ro": "ron",
 	"uk": "ukr", "fa": "fas", "ms": "msa", "tl": "tgl",
+	"fre": "fra", "ger": "deu", "chi": "zho", "rum": "ron", "per": "fas", "may": "msa",
 }
 
 func displayLanguage(code string) string {
@@ -203,39 +223,50 @@ func SelectedStreams(detected []AudioStream, codes []string) ([]AudioStream, err
 	return streams, nil
 }
 
-// AudioBitrate is min(source bitrate, 196 kbps). An unknown source bitrate is
-// capped at 196 kbps rather than guessed higher.
+// AudioBitrate is min(source bitrate, 196 kbps). An unknown source rate has
+// no target until it is measured.
 func AudioBitrate(source int) int {
 	const cap = 196_000
-	if source <= 0 || source > cap {
-		return cap
+	if source <= 0 {
+		return 0
 	}
-	return source
+	return min(source, cap)
 }
 
 // EncodeArgs builds the fixed H.264/AAC recipe.
-func EncodeArgs(input, output string, audio []AudioStream) []string {
-	args := []string{"-hide_banner", "-nostdin", "-y", "-i", input,
-		"-map", "0:v:0", "-map", "-0:s?", "-map", "-0:t?", "-map", "-0:d?"}
+func EncodeArgs(input, output string, video int, audio []AudioStream, maxBytes int64) []string {
+	args := []string{"-hide_banner", "-nostdin", "-n", "-loglevel", "error", "-filter_threads", "1"}
+	args = append(args, LocalMediaArgs()...)
+	args = append(args, "-i", input, "-map", "0:"+strconv.Itoa(video))
 	for _, stream := range audio {
 		args = append(args, "-map", "0:"+strconv.Itoa(stream.Index))
 	}
 	args = append(args,
-		"-c:v", "libx264", "-preset", "slow", "-crf", "26",
-		"-vf", "scale=-2:'min(540,ih)',scale='trunc(iw/2)*2':'trunc(ih/2)*2'",
-		"-pix_fmt", "yuv420p", "-sn", "-dn", "-map_metadata", "-1",
+		"-c:v", "libx264", "-preset", "slow", "-crf", "26", "-threads:v", "2",
+		"-vf", "scale=w='trunc(iw*min(1,540/ih)/2)*2':h='trunc(min(ih,540)/2)*2'",
+		"-pix_fmt", "yuv420p", "-fps_mode", "passthrough", "-force_key_frames", "expr:gte(t,n_forced*4)",
+		"-sn", "-dn", "-map_metadata", "-1", "-map_chapters", "-1",
 		"-c:a", "aac", "-ac", "2",
 	)
 	for i, stream := range audio {
-		args = append(args, "-b:a:"+strconv.Itoa(i), strconv.Itoa(AudioBitrate(stream.BitRate)))
+		index := strconv.Itoa(i)
+		args = append(args, "-b:a:"+index, strconv.Itoa(AudioBitrate(stream.BitRate)),
+			"-metadata:s:a:"+index, "language="+stream.Code)
 	}
-	args = append(args, "-movflags", "+faststart", output)
-	return args
+	return append(args, "-fs", strconv.FormatInt(maxBytes, 10), "-movflags", "+faststart", output)
+}
+
+// LocalMediaArgs restricts FFmpeg to single-file container demuxers. In
+// particular, playlists and manifests cannot open additional media inputs.
+func LocalMediaArgs() []string {
+	return []string{"-max_alloc", "67108864", "-threads", "2", "-protocol_whitelist", "file",
+		"-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mpegts,mpeg,avi,asf,flv,ogg"}
 }
 
 // ProbeArgs is the read-only probe command.
 func ProbeArgs(input string) []string {
-	return []string{"-v", "error", "-print_format", "json", "-show_format", "-show_streams", input}
+	args := []string{"-v", "error", "-print_format", "json", "-show_format", "-show_streams"}
+	return append(append(args, LocalMediaArgs()...), input)
 }
 
 // MovieDestination returns "Movies/Title (Year)/Title (Year).mp4".

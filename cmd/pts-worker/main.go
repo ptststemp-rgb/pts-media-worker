@@ -5,8 +5,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,10 +16,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"ptslibrary/internal/media"
@@ -39,13 +41,14 @@ type config struct {
 }
 
 type episode struct {
-	Season      int                 `json:"season"`
-	Episode     int                 `json:"episode"`
-	Title       string              `json:"title"`
-	SourceURL   string              `json:"sourceUrl"`
-	SourceName  string              `json:"sourceName"`
-	SourceBytes int64               `json:"sourceBytes"`
-	Audio       []media.AudioStream `json:"audio"`
+	Season        int                        `json:"season"`
+	Episode       int                        `json:"episode"`
+	Title         string                     `json:"title"`
+	SourceURL     string                     `json:"sourceUrl"`
+	SourceName    string                     `json:"sourceName"`
+	SourceBytes   int64                      `json:"sourceBytes"`
+	Audio         []media.AudioStream        `json:"audio"`
+	ArchiveMember *ziprange.MemberDescriptor `json:"archiveMember,omitempty"`
 }
 
 type worker struct {
@@ -53,6 +56,12 @@ type worker struct {
 	token  string
 	jobID  string
 	client *http.Client
+	scoped bool
+
+	progressMu    sync.Mutex
+	progressStage string
+	progressAt    time.Time
+	progressCh    chan progressPacket
 }
 
 func main() {
@@ -65,21 +74,32 @@ func main() {
 func run() error {
 	jobID := strings.TrimSpace(os.Getenv("PTS_JOB_ID"))
 	token := strings.TrimSpace(os.Getenv("PTS_WORKER_TOKEN"))
+	attempt := strings.TrimSpace(os.Getenv("PTS_ATTEMPT_ID"))
 	base := strings.TrimSuffix(strings.TrimSpace(os.Getenv("PTS_CALLBACK_URL")), "/")
 	if len(jobID) != 32 || !isHex(jobID) {
 		return errors.New("invalid job identifier")
 	}
-	if len(token) < 24 || len(token) > 128 {
-		return errors.New("worker token is missing")
-	}
-	if !strings.HasPrefix(base, "https://") {
+	if netsafe.CheckURL(base) != nil {
 		return errors.New("callback URL must use HTTPS")
 	}
 	client, err := httpClient()
 	if err != nil {
 		return err
 	}
-	w := &worker{base: base, token: token, jobID: jobID, client: client}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Hour+30*time.Minute)
+	defer cancel()
+	if attempt != "" {
+		token, err = claimWorkerGrant(ctx, client, base, jobID, attempt)
+		if err != nil {
+			return err
+		}
+	}
+	if len(token) < 24 || len(token) > 128 {
+		return errors.New("worker token is missing")
+	}
+	w := &worker{base: base, token: token, jobID: jobID, client: client, scoped: attempt != ""}
+	stopProgress := w.startProgress(ctx)
+	defer stopProgress()
 	job, err := w.fetchJob()
 	if err != nil {
 		return err
@@ -87,8 +107,9 @@ func run() error {
 	if job.ID != jobID || job.Generation < 1 {
 		return errors.New("job configuration is invalid")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Hour+30*time.Minute)
-	defer cancel()
+	if attempt != "" {
+		go w.maintainGrant(ctx, cancel)
+	}
 	if job.Status == "probing" {
 		if err := w.probeAll(ctx, job); err != nil {
 			w.fail(ctx, job, err)
@@ -103,6 +124,33 @@ func run() error {
 	return w.complete(ctx, job)
 }
 
+func (w *worker) maintainGrant(ctx context.Context, stop context.CancelFunc) {
+	tick := time.NewTicker(30 * time.Second)
+	defer tick.Stop()
+	failed := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			heartbeat, cancel := context.WithTimeout(ctx, 10*time.Second)
+			err := w.postJSON(heartbeat, "/api/worker/heartbeat", struct{}{})
+			cancel()
+			if err == nil {
+				failed = 0
+				continue
+			}
+			var status callbackStatusError
+			failed++
+			if (errors.As(err, &status) && (status == http.StatusUnauthorized || status == http.StatusForbidden ||
+				status == http.StatusConflict)) || failed >= 3 {
+				stop()
+				return
+			}
+		}
+	}
+}
+
 func httpClient() (*http.Client, error) {
 	transport := netsafe.Transport()
 	if pem := os.Getenv("PTS_CA_PEM"); pem != "" {
@@ -115,11 +163,14 @@ func httpClient() (*http.Client, error) {
 		}
 		transport.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
 	}
-	return &http.Client{Transport: transport}, nil
+	transport.ResponseHeaderTimeout = 20 * time.Second
+	return &http.Client{Transport: transport, CheckRedirect: safeRedirect}, nil
 }
 
 func (w *worker) fetchJob() (*config, error) {
-	request, err := http.NewRequest(http.MethodGet, w.base+"/api/worker/job?id="+url.QueryEscape(w.jobID), nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, w.base+"/api/worker/job?id="+url.QueryEscape(w.jobID), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -143,10 +194,10 @@ func (w *worker) fetchJob() (*config, error) {
 
 func (w *worker) probeAll(ctx context.Context, job *config) error {
 	for _, episode := range job.Episodes {
-		if err := w.event(ctx, job, "info", fmt.Sprintf("Probing S%02dE%02d", episode.Season, episode.Episode), "probing"); err != nil {
+		if err := w.event(ctx, job, "info", fmt.Sprintf("Probing S%02dE%02d", episode.Season, episode.Episode), "probing", episode.Season, episode.Episode); err != nil {
 			return err
 		}
-		input, cleanup, err := w.materialize(ctx, episode)
+		input, cleanup, err := w.materialize(ctx, episode, nil)
 		if err != nil {
 			return w.failWith(ctx, job, fmt.Sprintf("Probe download failed for S%02dE%02d", episode.Season, episode.Episode))
 		}
@@ -181,35 +232,37 @@ func (w *worker) processAll(ctx context.Context, job *config) error {
 			return errors.New("job has no selected audio")
 		}
 		tag := fmt.Sprintf("S%02dE%02d", episode.Season, episode.Episode)
-		if err := w.event(ctx, job, "info", "Downloading "+tag, "downloading"); err != nil {
+		stage, action := "downloading", "Downloading"
+		if archiveEpisode(episode) {
+			stage, action = "extracting", "Extracting"
+		}
+		if err := w.event(ctx, job, "info", action+" "+tag, stage, episode.Season, episode.Episode); err != nil {
 			return err
 		}
-		input, cleanup, err := w.materialize(ctx, episode)
+		report := func(done, total int64, rate float64) {
+			w.progress(ctx, job, stage, episode.Season, episode.Episode, done, total, rate, "B/s")
+		}
+		input, cleanup, err := w.materialize(ctx, episode, report)
 		if err != nil {
 			return fmt.Errorf("download failed for %s", tag)
 		}
 		output := filepath.Join(workdir, tag+".mp4")
-		if err := w.event(ctx, job, "info", "Encoding "+tag, "encoding"); err != nil {
-			cleanup()
-			return err
-		}
-		if err := runEncode(ctx, input, output, episode.Audio); err != nil {
-			cleanup()
-			return fmt.Errorf("encode failed for %s", tag)
-		}
+		err = w.encodeEpisode(ctx, job, episode, input, output, tag)
 		cleanup()
-		info, err := os.Stat(output)
-		if err != nil || info.Size() <= 0 {
-			return fmt.Errorf("encoded file is empty for %s", tag)
+		if err != nil {
+			return err
 		}
 		name, err := media.OutputFileName(job.Kind, job.Title, job.Year, episode.Season, episode.Episode)
 		if err != nil {
 			return err
 		}
-		if err := w.event(ctx, job, "info", "Uploading "+tag, "uploading"); err != nil {
+		if err := w.event(ctx, job, "info", "Uploading "+tag, "uploading", episode.Season, episode.Episode); err != nil {
 			return err
 		}
-		if err := w.upload(ctx, job, name, output); err != nil {
+		report = func(done, total int64, rate float64) {
+			w.progress(ctx, job, "uploading", episode.Season, episode.Episode, done, total, rate, "B/s")
+		}
+		if err := w.upload(ctx, job, name, output, episode, report); err != nil {
 			return fmt.Errorf("upload failed for %s", tag)
 		}
 		_ = os.Remove(output)
@@ -217,7 +270,15 @@ func (w *worker) processAll(ctx context.Context, job *config) error {
 	return nil
 }
 
-func (w *worker) materialize(ctx context.Context, episode episode) (string, func(), error) {
+func archiveEpisode(episode episode) bool {
+	if episode.ArchiveMember != nil {
+		return true
+	}
+	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(episode.SourceName)), ".zip") ||
+		isArchiveURL(episode.SourceURL)
+}
+
+func (w *worker) materialize(ctx context.Context, episode episode, report func(done, total int64, rate float64)) (string, func(), error) {
 	workdir, err := os.MkdirTemp("", "pts-source-*")
 	if err != nil {
 		return "", func() {}, err
@@ -227,17 +288,35 @@ func (w *worker) materialize(ctx context.Context, episode episode) (string, func
 		cleanup()
 		return "", func() {}, err
 	}
+	target := filepath.Join(workdir, "source")
+	if episode.ArchiveMember != nil {
+		source, err := ziprange.OpenMember(ctx, w.client, episode.SourceURL, *episode.ArchiveMember)
+		if err != nil {
+			cleanup()
+			return "", func() {}, err
+		}
+		err = writeSourceProgress(target, source, episode.ArchiveMember.Size, report)
+		_ = source.Close()
+		if err != nil {
+			cleanup()
+			return "", func() {}, err
+		}
+		return target, cleanup, nil
+	}
 	if strings.HasSuffix(strings.ToLower(strings.TrimSpace(episode.SourceName)), ".zip") ||
 		isArchiveURL(episode.SourceURL) {
-		path, err := extractArchive(ctx, episode.SourceURL, episode.SourceName, workdir)
+		path, err := extractArchive(ctx, episode.SourceURL, episode.SourceName, workdir, report)
 		if err != nil {
 			cleanup()
 			return "", func() {}, err
 		}
 		return path, cleanup, nil
 	}
-	target := filepath.Join(workdir, "source")
-	if err := download(ctx, w.client, episode.SourceURL, target); err != nil {
+	var expected int64
+	if len(episode.Audio) > 0 {
+		expected = episode.SourceBytes
+	}
+	if err := downloadOnceProgress(ctx, w.client, episode.SourceURL, target, expected, report); err != nil {
 		cleanup()
 		return "", func() {}, err
 	}
@@ -249,7 +328,7 @@ func isArchiveURL(raw string) bool {
 	return err == nil && strings.HasSuffix(strings.ToLower(parsed.Path), ".zip")
 }
 
-func extractArchive(ctx context.Context, raw, member, workdir string) (string, error) {
+func extractArchive(ctx context.Context, raw, member, workdir string, report func(done, total int64, rate float64)) (string, error) {
 	reader, err := ziprange.Open(ctx, netsafeClient(), raw)
 	if err != nil {
 		return "", err
@@ -271,14 +350,7 @@ func extractArchive(ctx context.Context, raw, member, workdir string) (string, e
 		}
 		defer source.Close()
 		target := filepath.Join(workdir, "source")
-		file, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-		if err != nil {
-			return "", err
-		}
-		written, copyErr := io.Copy(file, io.LimitReader(source, 100<<30))
-		syncErr := file.Sync()
-		closeErr := file.Close()
-		if copyErr != nil || syncErr != nil || closeErr != nil || written <= 0 {
+		if err := writeSourceProgress(target, source, entry.Size, report); err != nil {
 			return "", errors.New("archive member could not be extracted")
 		}
 		return target, nil
@@ -287,99 +359,105 @@ func extractArchive(ctx context.Context, raw, member, workdir string) (string, e
 }
 
 func netsafeClient() *http.Client {
-	return &http.Client{Timeout: 0, Transport: netsafe.Transport()}
+	transport := netsafe.Transport()
+	transport.ResponseHeaderTimeout = 20 * time.Second
+	return &http.Client{Transport: transport, CheckRedirect: safeRedirect}
 }
 
-// download performs one attempt. The job-level retry owns the three-attempt
-// budget so stage retries cannot multiply it.
-func download(ctx context.Context, client *http.Client, raw, target string) error {
-	return downloadOnce(ctx, client, raw, target)
+func safeRedirect(request *http.Request, via []*http.Request) error {
+	if len(via) >= 5 || via[0].Header.Get("Authorization") != "" || netsafe.CheckURL(request.URL.String()) != nil {
+		return http.ErrUseLastResponse
+	}
+	request.Header.Del("Referer")
+	return nil
 }
 
-func downloadOnce(ctx context.Context, client *http.Client, raw, target string) error {
+func downloadOnce(ctx context.Context, client *http.Client, raw, target string, expected int64) error {
+	return downloadOnceProgress(ctx, client, raw, target, expected, nil)
+}
+
+func downloadOnceProgress(ctx context.Context, client *http.Client, raw, target string, expected int64, report func(done, total int64, rate float64)) error {
+	if err := netsafe.CheckURL(raw); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Hour)
+	defer cancel()
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
 	if err != nil {
 		return err
 	}
+	request.Header.Set("Accept-Encoding", "identity")
 	response, err := client.Do(request)
 	if err != nil {
 		return errors.New("source is unreachable")
 	}
 	defer response.Body.Close()
-	if response.StatusCode < 200 || response.StatusCode > 299 || response.ContentLength > maxDownload {
+	if response.StatusCode != http.StatusOK {
 		return fmt.Errorf("source returned status %d", response.StatusCode)
 	}
-	file, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
-	if err != nil {
-		return err
+	if encoding := response.Header.Get("Content-Encoding"); encoding != "" && !strings.EqualFold(encoding, "identity") {
+		return errors.New("unexpected source content encoding")
 	}
-	written, copyErr := io.Copy(file, io.LimitReader(response.Body, maxDownload))
-	syncErr := file.Sync()
-	closeErr := file.Close()
-	if copyErr != nil || syncErr != nil || closeErr != nil || written <= 0 {
-		os.Remove(target)
-		return errors.New("source download did not complete")
+	idle := time.AfterFunc(sourceIdleTimeout, cancel)
+	defer idle.Stop()
+	if expected > 0 && response.ContentLength >= 0 && expected != response.ContentLength {
+		return errors.New("source length changed since audio detection")
 	}
-	return nil
+	if expected <= 0 {
+		expected = response.ContentLength
+	}
+	source := &sourceReader{Reader: response.Body, idle: idle}
+	return writeSourceProgress(target, source, expected, report)
 }
 
-func runProbe(ctx context.Context, input string) (media.Probe, error) {
-	var probe media.Probe
-	path, err := exec.LookPath("ffprobe")
-	if err != nil {
-		return probe, errors.New("ffprobe is not available")
-	}
-	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-	defer cancel()
-	command := exec.CommandContext(probeCtx, path, media.ProbeArgs(input)...)
-	var stdout bytes.Buffer
-	command.Stdout = &stdout
-	command.Stderr = io.Discard
-	if err := command.Run(); err != nil {
-		return probe, errors.New("ffprobe failed")
-	}
-	if err := json.Unmarshal(stdout.Bytes(), &probe); err != nil {
-		return probe, errors.New("ffprobe returned invalid JSON")
-	}
-	return probe, nil
-}
-
-func runEncode(ctx context.Context, input, output string, audio []media.AudioStream) error {
-	path, err := exec.LookPath("ffmpeg")
-	if err != nil {
-		return errors.New("ffmpeg is not available")
-	}
-	encodeCtx, cancel := context.WithTimeout(ctx, 5*time.Hour)
-	defer cancel()
-	command := exec.CommandContext(encodeCtx, path, media.EncodeArgs(input, output, audio)...)
-	command.Stdout = io.Discard
-	command.Stderr = io.Discard
-	return command.Run()
-}
-
-func (w *worker) upload(ctx context.Context, job *config, name, path string) error {
+func (w *worker) upload(ctx context.Context, job *config, name, path string, entry episode, report func(done, total int64, rate float64)) error {
 	info, err := os.Stat(path)
 	if err != nil {
 		return err
 	}
-	return w.uploadOnce(ctx, job, name, path, info.Size())
+	return w.uploadOnce(ctx, job, name, path, info.Size(), entry, report)
 }
 
-func (w *worker) uploadOnce(ctx context.Context, job *config, name, path string, size int64) error {
+func (w *worker) uploadOnce(ctx context.Context, job *config, name, path string, size int64, entry episode, report func(done, total int64, rate float64)) error {
 	file, err := os.Open(path)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
+	digest := sha256.New()
+	if n, err := io.Copy(digest, io.LimitReader(file, size+1)); err != nil || n != size {
+		return errors.New("could not hash the verified file at its expected length")
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return errors.New("could not reopen the verified file for transfer")
+	}
+	checksum := hex.EncodeToString(digest.Sum(nil))
+	if w.scoped {
+		blompReport := func(done, total int64, rate float64) {
+			w.progress(ctx, job, "uploading_blomp", entry.Season, entry.Episode, done, total, rate, "B/s")
+		}
+		if err := w.archiveFirst(ctx, job, name, file, size, checksum, entry.Season, entry.Episode, blompReport); err != nil {
+			_ = w.event(ctx, job, "warn", "Blomp upload unconfirmed; transferring to VPS", "transferring_vps", entry.Season, entry.Episode)
+		}
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return errors.New("could not reopen the file for the VPS transfer")
+		}
+		_ = w.event(ctx, job, "info", "Transferring to VPS", "transferring_vps", entry.Season, entry.Episode)
+		report = func(done, total int64, rate float64) {
+			w.progress(ctx, job, "transferring_vps", entry.Season, entry.Episode, done, total, rate, "B/s")
+		}
+	}
 	target := fmt.Sprintf("%s/api/worker/upload?id=%s&generation=%d&name=%s",
 		w.base, url.QueryEscape(job.ID), job.Generation, url.QueryEscape(name))
-	request, err := http.NewRequestWithContext(ctx, http.MethodPut, target, file)
+	body := newProgressReader(file, size, report)
+	request, err := http.NewRequestWithContext(ctx, http.MethodPut, target, body)
 	if err != nil {
 		return err
 	}
 	request.ContentLength = size
 	request.Header.Set("Authorization", "Bearer "+w.token)
 	request.Header.Set("Content-Type", "application/octet-stream")
+	request.Header.Set("X-PTS-SHA256", checksum)
 	response, err := w.client.Do(request)
 	if err != nil {
 		return errors.New("control plane is unreachable")
@@ -418,10 +496,18 @@ func (w *worker) failWith(ctx context.Context, job *config, message string) erro
 	return errors.New(message)
 }
 
-func (w *worker) event(ctx context.Context, job *config, level, message, stage string) error {
-	return w.postJSON(ctx, "/api/worker/event", map[string]any{
+func (w *worker) event(ctx context.Context, job *config, level, message, stage string, position ...int) error {
+	payload := map[string]any{
 		"id": job.ID, "generation": job.Generation, "level": level, "message": message, "stage": stage,
-	})
+	}
+	if len(position) == 1 {
+		return errors.New("a worker event position needs both season and episode")
+	}
+	if len(position) >= 2 {
+		payload["season"] = position[0]
+		payload["episode"] = position[1]
+	}
+	return w.postJSON(ctx, "/api/worker/event", payload)
 }
 
 func (w *worker) postJSON(ctx context.Context, path string, payload any) error {
@@ -442,9 +528,15 @@ func (w *worker) postJSON(ctx context.Context, path string, payload any) error {
 	defer response.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 	if response.StatusCode < 200 || response.StatusCode > 299 {
-		return fmt.Errorf("control plane returned status %d", response.StatusCode)
+		return callbackStatusError(response.StatusCode)
 	}
 	return nil
+}
+
+type callbackStatusError int
+
+func (e callbackStatusError) Error() string {
+	return fmt.Sprintf("control plane returned status %d", e)
 }
 
 func isHex(value string) bool {
